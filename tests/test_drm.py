@@ -18,7 +18,7 @@ class FakeRun:
         self.calls: list[list[str]] = []
         self.behaviours = behaviours or {}
 
-    def __call__(self, cmd, capture_output=True, text=True, timeout=None):  # noqa: ANN001
+    def __call__(self, cmd, capture_output=True, text=True, timeout=None, input=None, **kwargs):  # noqa: ANN001
         self.calls.append(list(cmd))
         binary = Path(cmd[0]).name
         behaviour = self.behaviours.get(binary)
@@ -65,8 +65,55 @@ def test_ensure_activated_is_idempotent(monkeypatch, workdir: Path) -> None:
     assert len(run.calls) == 1
 
 
+def test_ensure_activated_accepts_nonzero_exit_when_files_exist(monkeypatch, workdir: Path) -> None:
+    """libgourou can print the success line and still return non-zero."""
+
+    def activate_nonzero(cmd, **kwargs):  # noqa: ANN001
+        activate(cmd)
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="anonymous fully signed and device activated", stderr=""
+        )
+
+    monkeypatch.setattr(drm.subprocess, "run", activate_nonzero)
+    monkeypatch.setattr(drm.shutil, "which", lambda name: f"/usr/local/bin/{name}")
+    toolchain = AdeptToolchain(workdir / "adept")
+    toolchain.ensure_activated()
+    assert toolchain.activated
+
+
+def test_ensure_activated_cools_down_after_failure(monkeypatch, workdir: Path) -> None:
+    calls: list[list[str]] = []
+
+    def boom(cmd, **kwargs):  # noqa: ANN001
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="activation refused")
+
+    monkeypatch.setattr(drm.subprocess, "run", boom)
+    monkeypatch.setattr(drm.shutil, "which", lambda name: f"/usr/local/bin/{name}")
+    toolchain = AdeptToolchain(workdir / "adept")
+    with pytest.raises(DrmError):
+        toolchain.ensure_activated()
+    with pytest.raises(DrmError) as excinfo:
+        toolchain.ensure_activated()
+    assert "cooling down" in str(excinfo.value)
+    assert len(calls) == 1
+
+
+def test_ensure_activated_removes_a_partial_device_directory(monkeypatch, workdir: Path) -> None:
+    partial = workdir / "adept"
+    partial.mkdir(parents=True)
+    (partial / "stale").write_text("x", encoding="utf-8")
+    run = FakeRun({"adept_activate": activate})
+    monkeypatch.setattr(drm.subprocess, "run", run)
+    monkeypatch.setattr(drm.shutil, "which", lambda name: f"/usr/local/bin/{name}")
+    toolchain = AdeptToolchain(workdir / "adept")
+    toolchain.ensure_activated()
+    assert toolchain.activated
+    assert not (partial / "stale").exists()
+
+
 def test_ensure_activated_reports_failure(monkeypatch, workdir: Path) -> None:
-    def boom(cmd, capture_output=True, text=True, timeout=None):  # noqa: ANN001
+    def boom(cmd, capture_output=True, text=True, timeout=None, **kwargs):  # noqa: ANN001
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="activation refused")
 
     monkeypatch.setattr(drm.subprocess, "run", boom)
@@ -101,7 +148,7 @@ def test_fulfil_acsm_downloads_and_removes_drm(monkeypatch, workdir: Path) -> No
 
 
 def test_fulfil_acsm_failure(monkeypatch, workdir: Path) -> None:
-    def download_fail(cmd, capture_output=True, text=True, timeout=None):  # noqa: ANN001
+    def download_fail(cmd, capture_output=True, text=True, timeout=None, **kwargs):  # noqa: ANN001
         if Path(cmd[0]).name == "acsmdownloader":
             return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="E_ADEPT_REQUEST_EXPIRED")
         activate(cmd)
