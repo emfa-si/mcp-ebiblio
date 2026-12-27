@@ -9,6 +9,7 @@ from ebiblio_mcp.client import (
     AuthenticationError,
     EbiblioClient,
     EbiblioError,
+    RateLimitError,
     parse_activity_page,
     parse_counters,
     parse_resource_page,
@@ -70,8 +71,30 @@ def test_login_refused(settings: Settings) -> None:
     session.add_static("GET", r"/ebiblio_auth_sign_in$", make_response(text=fixture("login.html")))
     session.add_static("POST", r"/ebiblio_auth_sign_in$", make_response(text=fixture("login.html")))
 
+    client = build_client(settings, session, logged_in=False)
     with pytest.raises(AuthenticationError):
-        build_client(settings, session).login()
+        client.login()
+    # The refusal is cached for the process: a second call must not POST again.
+    with pytest.raises(AuthenticationError):
+        client.login()
+    assert len(session.calls_for(r"/ebiblio_auth_sign_in", "POST")) == 1
+
+
+def test_login_rate_limit_carries_retry_after_and_is_not_retried(settings: Settings) -> None:
+    session = FakeSession()
+    session.add_static("GET", r"/ebiblio_auth_sign_in$", make_response(text=fixture("login.html")))
+    limited = make_response(status=429, text='{"errorCode":"ERROR_TOO_MANY_LOGIN_ATTEMPTS"}')
+    limited.headers["Retry-After"] = "900"
+    session.add_static("POST", r"/ebiblio_auth_sign_in$", limited)
+
+    client = build_client(settings, session, logged_in=False)
+    with pytest.raises(RateLimitError) as err:
+        client.login()
+    assert err.value.retry_after == 900
+    assert err.value.error_code == "ERROR_TOO_MANY_LOGIN_ATTEMPTS"
+    with pytest.raises(RateLimitError):
+        client.login()
+    assert len(session.calls_for(r"/ebiblio_auth_sign_in", "POST")) == 1
 
 
 def test_search_parses_json_api(settings: Settings) -> None:

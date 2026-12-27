@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — 2026-12-27
+
+**Stop on a refused or rate-limited login.** eBiblio locks an account when a
+client keeps trying wrong credentials.
+
+- `EbiblioClient.login()` raises `AuthenticationError` as before and caches the
+  refusal for the process, so a second call cannot send another login POST.
+- HTTP 429 raises the new `RateLimitError` (with `retry_after` from
+  `Retry-After` and `error_code` when present), also cached; non-429 HTTP
+  errors are reported instead of being mistaken for a successful login.
+- README documents the no-retry rule; tests pin the cached refusal and the 429
+  shape with `Retry-After`.
+
 ## 0.1.1 — 2026-10-22
 
 **Registered with Hermes** as the `ebiblio-andalucia` MCP server, so the eight

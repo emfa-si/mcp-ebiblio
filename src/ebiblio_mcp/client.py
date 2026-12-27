@@ -7,6 +7,7 @@ public ``/v1/resources.json`` catalogue API for searching.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -31,6 +32,43 @@ class EbiblioError(RuntimeError):
 
 class AuthenticationError(EbiblioError):
     """Login was refused or the session expired and could not be renewed."""
+
+
+class RateLimitError(EbiblioError):
+    """The platform asked us to stop (HTTP 429); wait ``retry_after`` seconds."""
+
+    def __init__(self, message: str, *, retry_after: int | None = None,
+                 error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.error_code = error_code
+
+
+def _retry_after_seconds(headers: Any) -> int | None:
+    """The numeric ``Retry-After`` header, if present."""
+    try:
+        items = headers.items()
+    except AttributeError:
+        return None
+    for key, value in items:
+        if str(key).lower() == "retry-after":
+            text = str(value).strip()
+            return int(text) if text.isdigit() else None
+    return None
+
+
+def _error_code(response: Any) -> str | None:
+    """A JSON ``errorCode`` field, if the platform sent one."""
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - not every error body is JSON
+        try:
+            payload = json.loads(getattr(response, "text", "") or "")
+        except Exception:  # noqa: BLE001
+            return None
+    if isinstance(payload, dict) and payload.get("errorCode"):
+        return str(payload["errorCode"])
+    return None
 
 
 @dataclass
@@ -124,12 +162,34 @@ class EbiblioClient:
             }
         )
         self._logged_in = False
+        #: A refused or rate-limited login is not retried by this process;
+        #: repeated bad attempts can lock the library account.
+        self._login_error: EbiblioError | None = None
 
     # ------------------------------------------------------------------ auth
     def login(self) -> None:
-        """Authenticate and keep the session cookie."""
+        """Authenticate and keep the session cookie.
+
+        A refused login is cached for this process, and a 429 is raised as
+        :class:`RateLimitError`: repeated bad attempts can lock the account, so
+        callers must stop rather than retry in a loop.
+        """
+        if self._login_error is not None:
+            raise self._login_error
         url = urljoin(self.settings.base_url + "/", "ebiblio_auth_sign_in")
         resp = self.session.get(url, timeout=self.settings.timeout)
+        if resp.status_code == 429:
+            retry_after = _retry_after_seconds(resp.headers)
+            error = RateLimitError(
+                "eBiblio login rate-limited"
+                + (f" (Retry-After {retry_after}s)" if retry_after is not None else ""),
+                retry_after=retry_after,
+                error_code=_error_code(resp),
+            )
+            self._login_error = error
+            raise error
+        if resp.status_code >= 400:
+            raise EbiblioError(f"login page failed (HTTP {resp.status_code})")
         token = _extract_csrf(resp.text)
         if not token:
             raise AuthenticationError("login page did not contain a CSRF token")
@@ -144,10 +204,25 @@ class EbiblioClient:
             allow_redirects=True,
             timeout=self.settings.timeout,
         )
+        if resp.status_code == 429:
+            retry_after = _retry_after_seconds(resp.headers)
+            error = RateLimitError(
+                "eBiblio login rate-limited"
+                + (f" (Retry-After {retry_after}s)" if retry_after is not None else ""),
+                retry_after=retry_after,
+                error_code=_error_code(resp),
+            )
+            self._login_error = error
+            raise error
+        if resp.status_code >= 400:
+            raise EbiblioError(f"login request failed (HTTP {resp.status_code})")
         soup = BeautifulSoup(resp.text, "html.parser")
         if soup.select_one("form#form-authentication") is not None:
-            raise AuthenticationError("eBiblio refused the credentials")
+            error = AuthenticationError("eBiblio refused the credentials")
+            self._login_error = error
+            raise error
         self._logged_in = True
+        self._login_error = None
         log.info("authenticated against %s", self.settings.base_url)
 
     def _ensure_login(self) -> None:

@@ -34,6 +34,12 @@ Resource ids are the ones in eBiblio URLs, e.g.
 - Docker (for the container) or Python 3.13 + `make test`.
 - An available loan slot on the account (eBiblio Andalucía: 5 simultaneous).
 
+A refused login must not be retried: `EbiblioClient.login()` raises
+`AuthenticationError` and caches it for the process, and an HTTP 429 raises
+`RateLimitError` (with `retry_after` when the platform sends `Retry-After`).
+Repeated bad attempts can temporarily lock the library account, so stop until
+the credentials are fixed or the cooldown has passed.
+
 ## Quickstart
 
 ```bash
